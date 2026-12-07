@@ -10,5 +10,9 @@ public record Doctor
     public string Specialty { get; init; } = string.Empty;
     public string RoomNumber { get; init; } = string.Empty;
     public bool IsActive { get; init; } = true;
-}
 
+    /// <summary>
+    /// Số bệnh nhân tối đa bác sĩ nhận khám trong ngày (Bài 1 - GraphQL).
+    /// </summary>
+    public int MaxDailyPatients { get; init; } = 20;
+}

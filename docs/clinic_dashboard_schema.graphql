@@ -1,0 +1,223 @@
+# ==============================================================================
+# BÀI 4: LƯỢC ĐỒ GRAPHQL (SDL) CHO BẢNG ĐIỀU KHIỂN QUẢN LÝ PHÒNG KHÁM / BÁC SĨ
+# Hệ thống: ClinicQueueSystem (Đề tài 09)
+# Mục tiêu: Cho phép màn hình Dashboard của Admin / Bác sĩ tải toàn bộ dữ liệu
+#           tổng hợp (Bác sĩ, Hàng đợi, Cảnh báo trễ giờ) chỉ trong 1 request.
+# ==============================================================================
+
+scalar DateTime
+
+"""
+Trạng thái xử lý của một lịch hẹn khám bệnh (khớp với Shared.Contracts.Enums.AppointmentStatus).
+"""
+enum AppointmentStatus {
+  PENDING
+  CONFIRMED
+  IN_PROGRESS
+  COMPLETED
+  CANCELLED
+  FAILED
+}
+
+"""
+Trạng thái hiện tại của vé số thứ tự trong hàng đợi phòng khám.
+"""
+enum QueueTicketStatus {
+  WAITING
+  SERVING
+  COMPLETED
+  SKIPPED
+}
+
+"""
+Thông tin bệnh nhân tối giản phục vụ hiển thị trên bảng điều khiển và cảnh báo.
+"""
+type Patient {
+  id: ID!
+  fullName: String!
+  phoneNumber: String!
+  email: String
+  dateOfBirth: DateTime!
+}
+
+"""
+Khung giờ khám của bác sĩ.
+"""
+type TimeSlot {
+  id: ID!
+  doctorId: ID!
+  startTime: DateTime!
+  endTime: DateTime!
+  isBooked: Boolean!
+  isAvailable: Boolean!
+  maxCapacity: Int!
+}
+
+"""
+Thông tin chi tiết một lịch hẹn khám bệnh.
+"""
+type Appointment {
+  id: ID!
+  appointmentDate: DateTime!
+  status: AppointmentStatus!
+  reason: String
+  createdAt: DateTime!
+  updatedAt: DateTime
+  patient: Patient!
+  doctor: DoctorDashboardSummary!
+  slot: TimeSlot!
+}
+
+"""
+Vé số thứ tự trong hàng đợi hiện tại của phòng khám,
+gắn kèm trạng thái xử lý của lịch hẹn tương ứng.
+"""
+type QueueTicket {
+  id: ID!
+  appointmentId: ID!
+  doctorId: ID!
+  ticketNumber: Int!
+  estimatedTime: DateTime!
+  ticketStatus: QueueTicketStatus!
+  appointmentStatus: AppointmentStatus!
+  patientName: String!
+  doctorName: String!
+  roomNumber: String!
+  createdAt: DateTime!
+}
+
+"""
+Thông tin bác sĩ kèm các chỉ số thống kê hiệu suất khám trong ngày cho Dashboard.
+"""
+type DoctorDashboardSummary {
+  id: ID!
+  fullName: String!
+  specialty: String!
+  roomNumber: String!
+  isActive: Boolean!
+  maxDailyPatients: Int!
+
+  # Tổng số lịch hẹn đã đặt trong ngày của bác sĩ
+  totalAppointments: Int!
+
+  # Số lịch hẹn đã hoàn thành (AppointmentStatus.COMPLETED)
+  completedAppointments: Int!
+
+  # Tỉ lệ hoàn thành khám (0.0 -> 1.0 hoặc phần trăm 0 -> 100 tùy quy ước hiển thị)
+  completionRate: Float!
+
+  # Các quan hệ lồng nhau tùy chọn theo nhu cầu từng widget trên Dashboard
+  slots: [TimeSlot!]!
+  activeQueue: [QueueTicket!]!
+}
+
+"""
+Bản ghi cảnh báo các bệnh nhân / lịch hẹn bị trễ giờ hoặc quá hạn khám.
+"""
+type OverdueAppointment {
+  appointmentId: ID!
+  ticketNumber: Int
+  scheduledTime: DateTime!
+  minutesOverdue: Int!
+  status: AppointmentStatus!
+  reason: String
+  patient: Patient!
+  doctor: DoctorDashboardSummary!
+}
+
+"""
+Đối tượng tổng hợp gốc cho màn hình Admin / Doctor Dashboard.
+"""
+type ClinicDashboard {
+  generatedAt: DateTime!
+  doctors: [DoctorDashboardSummary!]!
+  currentQueue: [QueueTicket!]!
+  overdueAppointments: [OverdueAppointment!]!
+}
+
+type Query {
+  """
+  Truy vấn toàn bộ dữ liệu Bảng điều khiển Quản lý Phòng khám trong 1 request duy nhất.
+  """
+  clinicDashboard(date: DateTime, doctorId: ID): ClinicDashboard!
+
+  """
+  Danh sách bác sĩ kèm thống kê hiệu suất khám.
+  """
+  doctors(onlyActive: Boolean = true): [DoctorDashboardSummary!]!
+
+  """
+  Danh sách hàng đợi hiện tại theo bác sĩ (nếu truyền doctorId) hoặc toàn phòng khám.
+  """
+  queueTickets(doctorId: ID, status: QueueTicketStatus): [QueueTicket!]!
+
+  """
+  Danh sách bệnh nhân / lịch hẹn bị trễ giờ hoặc quá hạn khám vượt ngưỡng phút quy định.
+  """
+  overdueAppointments(graceMinutes: Int = 15, doctorId: ID): [OverdueAppointment!]!
+}
+
+# ==============================================================================
+# CÂU TRUY VẤN GRAPHQL MẪU TỪ CLIENT CHO MÀN HÌNH DASHBOARD (1 REQUEST DUY NHẤT)
+# ==============================================================================
+# query GetClinicAdminDashboard($targetDate: DateTime) {
+#   clinicDashboard(date: $targetDate) {
+#     generatedAt
+#
+#     # 1. Danh sách bác sĩ kèm tổng số lịch hẹn và tỉ lệ hoàn thành khám
+#     doctors {
+#       id
+#       fullName
+#       specialty
+#       roomNumber
+#       maxDailyPatients
+#       totalAppointments
+#       completedAppointments
+#       completionRate
+#     }
+#
+#     # 2. Danh sách hàng đợi hiện tại kèm trạng thái xử lý
+#     currentQueue {
+#       id
+#       ticketNumber
+#       ticketStatus
+#       appointmentStatus
+#       estimatedTime
+#       patientName
+#       doctorName
+#       roomNumber
+#     }
+#
+#     # 3. Danh sách bệnh nhân / lịch hẹn bị trễ giờ hoặc quá hạn khám
+#     overdueAppointments {
+#       appointmentId
+#       ticketNumber
+#       scheduledTime
+#       minutesOverdue
+#       status
+#       patient {
+#         id
+#         fullName
+#         phoneNumber
+#       }
+#       doctor {
+#         id
+#         fullName
+#         roomNumber
+#       }
+#     }
+#   }
+# }
+#
+# GIẢI THÍCH CÁCH HOẠT ĐỘNG:
+# 1. Single Round-Trip (Gộp 3 truy vấn REST thành 1 GraphQL request):
+#    Thay vì Client phải gọi rời rạc GET /doctors, GET /queues/{doctorId} cho từng bác sĩ
+#    và GET /appointments/overdue, màn hình Dashboard chỉ gửi 1 POST /graphql duy nhất.
+# 2. Field Projection (Không Over-fetching):
+#    Mỗi widget trên Dashboard (Bảng thống kê bác sĩ, Bảng hàng đợi, Bảng cảnh báo trễ hẹn)
+#    chỉ yêu cầu chính xác các trường cần vẽ lên UI (ví dụ patient chỉ lấy id, fullName, phoneNumber,
+#    bỏ qua email/address/dateOfBirth).
+# 3. Computed & Nested Resolution:
+#    Các trường tổng hợp như totalAppointments, completionRate và minutesOverdue được tính toán
+#    ở tầng Resolver phía Server; các quan hệ lồng nhau (patient, doctor) được GraphQL phân giải
+#    theo đúng cấu trúc cây mà giao diện mong muốn.

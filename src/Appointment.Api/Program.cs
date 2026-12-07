@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using Appointment.Api.GraphQL;
 using Appointment.Api.Hubs;
 using Microsoft.AspNetCore.SignalR;
 using Shared.Contracts.DTOs;
@@ -48,10 +49,17 @@ app.UseCors();
 // =============================================================================
 var doctors = new List<Doctor>
 {
-    new() { Id = Guid.Parse("11111111-1111-1111-1111-111111111111"), FullName = "BS. Nguyễn Văn A", Specialty = "Nội tổng quát", RoomNumber = "Phòng 101", IsActive = true },
-    new() { Id = Guid.Parse("22222222-2222-2222-2222-222222222222"), FullName = "BS. Trần Thị B", Specialty = "Tim mạch", RoomNumber = "Phòng 102", IsActive = true },
-    new() { Id = Guid.Parse("33333333-3333-3333-3333-333333333333"), FullName = "BS. Lê Văn C", Specialty = "Nhi khoa", RoomNumber = "Phòng 103", IsActive = true },
-    new() { Id = Guid.Parse("44444444-4444-4444-4444-444444444444"), FullName = "BS. Phạm Thị D", Specialty = "Da liễu", RoomNumber = "Phòng 104", IsActive = true }
+    new() { Id = Guid.Parse("11111111-1111-1111-1111-111111111111"), FullName = "BS. Nguyễn Văn A", Specialty = "Nội tổng quát", RoomNumber = "Phòng 101", IsActive = true, MaxDailyPatients = 25 },
+    new() { Id = Guid.Parse("22222222-2222-2222-2222-222222222222"), FullName = "BS. Trần Thị B", Specialty = "Tim mạch", RoomNumber = "Phòng 102", IsActive = true, MaxDailyPatients = 20 },
+    new() { Id = Guid.Parse("33333333-3333-3333-3333-333333333333"), FullName = "BS. Lê Văn C", Specialty = "Nhi khoa", RoomNumber = "Phòng 103", IsActive = true, MaxDailyPatients = 30 },
+    new() { Id = Guid.Parse("44444444-4444-4444-4444-444444444444"), FullName = "BS. Phạm Thị D", Specialty = "Da liễu", RoomNumber = "Phòng 104", IsActive = true, MaxDailyPatients = 18 }
+};
+
+var patients = new List<Patient>
+{
+    new() { Id = Guid.Parse("88888888-8888-8888-8888-888888888888"), FullName = "Nguyễn Minh Quân", PhoneNumber = "0901234567", Email = "quan.nm@example.com" },
+    new() { Id = Guid.Parse("77777777-7777-7777-7777-777777777777"), FullName = "Trần Thu Hà", PhoneNumber = "0912345678", Email = "ha.tt@example.com" },
+    new() { Id = Guid.Parse("66666666-6666-6666-6666-666666666666"), FullName = "Lê Hoàng Nam", PhoneNumber = "0987654321", Email = "nam.lh@example.com" }
 };
 
 var today = DateTime.Today;
@@ -77,7 +85,7 @@ var slots = new List<TimeSlot>
 var appointments = new ConcurrentDictionary<Guid, AppointmentModel>();
 int globalTicketSequence = 10; // Bắt đầu từ số 10 để mô phỏng hàng đợi đang hoạt động
 
-// Khởi tạo một lịch hẹn mẫu
+// Khởi tạo một số lịch hẹn mẫu và vé hàng đợi phục vụ REST & GraphQL Nested Queries
 var sampleAppointmentId = Guid.Parse("99999999-9999-9999-9999-999999999999");
 appointments.TryAdd(sampleAppointmentId, new AppointmentModel
 {
@@ -90,6 +98,48 @@ appointments.TryAdd(sampleAppointmentId, new AppointmentModel
     Reason = "Tái khám định kỳ tăng huyết áp",
     CreatedAt = DateTime.UtcNow.AddMinutes(-30)
 });
+
+var sampleAppointment2Id = Guid.Parse("99999999-9999-9999-9999-999999999992");
+appointments.TryAdd(sampleAppointment2Id, new AppointmentModel
+{
+    Id = sampleAppointment2Id,
+    PatientId = Guid.Parse("77777777-7777-7777-7777-777777777777"),
+    DoctorId = Guid.Parse("22222222-2222-2222-2222-222222222222"),
+    TimeSlotId = Guid.Parse("b2222222-0000-0000-0000-000000000001"),
+    AppointmentDate = today.AddHours(8),
+    Status = AppointmentStatus.Completed,
+    Reason = "Kiểm tra nhịp tim và đo điện tâm đồ",
+    CreatedAt = DateTime.UtcNow.AddMinutes(-60),
+    UpdatedAt = DateTime.UtcNow.AddMinutes(-20)
+});
+
+var sampleAppointment3Id = Guid.Parse("99999999-9999-9999-9999-999999999993");
+appointments.TryAdd(sampleAppointment3Id, new AppointmentModel
+{
+    Id = sampleAppointment3Id,
+    PatientId = Guid.Parse("66666666-6666-6666-6666-666666666666"),
+    DoctorId = Guid.Parse("44444444-4444-4444-4444-444444444444"),
+    TimeSlotId = Guid.Parse("d4444444-0000-0000-0000-000000000001"),
+    AppointmentDate = today.AddHours(13).AddMinutes(30),
+    Status = AppointmentStatus.Pending,
+    Reason = "Khám viêm da cơ địa",
+    CreatedAt = DateTime.UtcNow.AddMinutes(-10)
+});
+
+var queueTickets = new ConcurrentBag<QueueTicket>
+{
+    new() { Id = Guid.Parse("e1111111-0000-0000-0000-000000000001"), AppointmentId = sampleAppointmentId, DoctorId = Guid.Parse("11111111-1111-1111-1111-111111111111"), TicketNumber = 9, EstimatedTime = today.AddHours(9), Status = "Serving" },
+    new() { Id = Guid.Parse("e2222222-0000-0000-0000-000000000002"), AppointmentId = sampleAppointment2Id, DoctorId = Guid.Parse("22222222-2222-2222-2222-222222222222"), TicketNumber = 4, EstimatedTime = today.AddHours(8), Status = "Completed" },
+    new() { Id = Guid.Parse("e4444444-0000-0000-0000-000000000003"), AppointmentId = sampleAppointment3Id, DoctorId = Guid.Parse("44444444-4444-4444-4444-444444444444"), TicketNumber = 1, EstimatedTime = today.AddHours(13).AddMinutes(30), Status = "Waiting" }
+};
+
+var graphqlExecutor = new SimpleGraphqlExecutor(
+    getDoctors: () => doctors.ToList(),
+    getSlots: () => slots.ToList(),
+    getAppointments: () => appointments.Values.ToList(),
+    getPatients: () => patients.ToList(),
+    getQueueTickets: () => queueTickets.ToList()
+);
 
 // =============================================================================
 // ROOT & SIGNALR HUB REGISTRATION
@@ -272,6 +322,17 @@ app.MapPost("/appointments", (CreateAppointmentRequest request, IHubContext<Queu
                 };
                 appointments[appointment.Id] = confirmedAppointment;
 
+                queueTickets.Add(new QueueTicket
+                {
+                    Id = Guid.NewGuid(),
+                    AppointmentId = appointment.Id,
+                    DoctorId = appointment.DoctorId,
+                    TicketNumber = ticketNumber,
+                    EstimatedTime = DateTime.UtcNow.AddMinutes(ticketNumber * 10),
+                    Status = "Waiting",
+                    CreatedAt = DateTime.UtcNow
+                });
+
                 // Đánh dấu slot đã đặt
                 var slotIndex = slots.FindIndex(s => s.Id == slot.Id);
                 if (slotIndex >= 0)
@@ -402,6 +463,22 @@ app.MapGet("/queues/{doctorId:guid}", (Guid doctorId, ILogger<Program> log) =>
     };
 
     return Results.Ok(mockQueueStatus);
+});
+
+// =============================================================================
+// GRAPHQL ENDPOINT (POST /graphql) - Bài 1, 2, 3
+// =============================================================================
+app.MapPost("/graphql", (GraphqlRequest request, ILogger<Program> log) =>
+{
+    log.LogInformation("[POST /graphql] Executing GraphQL query");
+    var result = graphqlExecutor.Execute(request.Query);
+
+    if (result.HasErrors)
+    {
+        return Results.BadRequest(new { errors = result.Errors });
+    }
+
+    return Results.Ok(new { data = result.Data });
 });
 
 app.Run();

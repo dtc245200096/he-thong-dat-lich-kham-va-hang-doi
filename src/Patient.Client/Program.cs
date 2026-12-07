@@ -1,5 +1,7 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Net.Http.Json;
+using System.Text;
 using System.Text.Json;
 using Microsoft.AspNetCore.SignalR.Client;
 using Microsoft.Extensions.Configuration;
@@ -34,6 +36,16 @@ var activeTrackingAppointments = new ConcurrentBag<Guid>();
 // Khởi tạo SignalR Hub Connection với chính sách tự động kết nối lại
 var hubConnection = BuildHubConnection(signalRHubUrl, activeTrackingAppointments, httpClient);
 
+// Hỗ trợ chạy kiểm thử tự động các bài GraphQL qua tham số dòng lệnh (--verify-graphql)
+if (args.Contains("--verify-graphql", StringComparer.OrdinalIgnoreCase))
+{
+    await RunGraphqlSelectedFieldsAsync(httpClient);
+    await RunGraphqlNestedQueryAsync(httpClient);
+    await RunRestVsGraphqlBenchmarkAsync(httpClient);
+    await hubConnection.DisposeAsync();
+    return;
+}
+
 bool running = true;
 while (running)
 {
@@ -44,6 +56,9 @@ while (running)
     Console.WriteLine("4. [Yêu cầu 4] Kiểm thử MẤT KẾT NỐI SignalR & Cơ chế Re-sync qua REST");
     Console.WriteLine("5. Xem danh sách Bác sĩ & Khung giờ khám (REST API thuần túy)");
     Console.WriteLine("6. Tra cứu chi tiết một lịch hẹn bất kỳ qua REST (GET /appointments/{id})");
+    Console.WriteLine("7. [GraphQL - Bài 1] Truy vấn bác sĩ chỉ lấy 3 trường (id, name, maxDailyPatients)");
+    Console.WriteLine("8. [GraphQL - Bài 2] Truy vấn lồng nhau nhiều cấp (doctors -> slots & appointments)");
+    Console.WriteLine("9. [GraphQL - Bài 3] Benchmark hiệu năng REST vs GraphQL (10 requests liên tiếp)");
     Console.WriteLine("0. Thoát");
     Console.Write("\nNhập lựa chọn của bạn: ");
 
@@ -71,6 +86,15 @@ while (running)
                 break;
             case "6":
                 await LookupAppointmentDetailsAsync(httpClient);
+                break;
+            case "7":
+                await RunGraphqlSelectedFieldsAsync(httpClient);
+                break;
+            case "8":
+                await RunGraphqlNestedQueryAsync(httpClient);
+                break;
+            case "9":
+                await RunRestVsGraphqlBenchmarkAsync(httpClient);
                 break;
             case "0":
                 running = false;
@@ -541,4 +565,161 @@ static async Task LookupAppointmentDetailsAsync(HttpClient client)
     var res = await client.GetAsync($"/appointments/{id}");
     var content = await res.Content.ReadAsStringAsync();
     Console.WriteLine($"\nPhản hồi từ Server (HTTP {res.StatusCode}):\n{content}");
+}
+
+// =============================================================================
+// BÀI 1: GRAPHQL TRUY VẤN ĐÚNG 3 TRƯỜNG (id, name, maxDailyPatients)
+// =============================================================================
+static async Task RunGraphqlSelectedFieldsAsync(HttpClient client)
+{
+    Console.WriteLine("================================================================================");
+    Console.WriteLine("   [GRAPHQL - BÀI 1] TRUY VẤN BÁC SĨ CHỈ LẤY 3 TRƯỜNG (id, name, maxDailyPatients)");
+    Console.WriteLine("================================================================================");
+
+    const string query = """
+        query {
+            doctors {
+                id
+                name
+                maxDailyPatients
+            }
+        }
+        """;
+
+    Console.WriteLine("Query gửi lên POST /graphql:");
+    Console.WriteLine(query);
+
+    var jsonFormatted = await ExecuteGraphqlAndFormatAsync(client, query);
+    Console.ForegroundColor = ConsoleColor.Green;
+    Console.WriteLine("\nKết quả JSON trả về:");
+    Console.ResetColor();
+    Console.WriteLine(jsonFormatted);
+}
+
+// =============================================================================
+// BÀI 2: GRAPHQL TRUY VẤN LỒNG NHAU NHIỀU CẤP (NESTED QUERIES)
+// =============================================================================
+static async Task RunGraphqlNestedQueryAsync(HttpClient client)
+{
+    Console.WriteLine("================================================================================");
+    Console.WriteLine("   [GRAPHQL - BÀI 2] TRUY VẤN LỒNG NHAU NHIỀU CẤP (doctors -> slots & appointments)");
+    Console.WriteLine("================================================================================");
+
+    const string query = """
+        query {
+            doctors {
+                id
+                name
+                specialty
+                maxDailyPatients
+                slots {
+                    id
+                    startTime
+                    endTime
+                    isAvailable
+                }
+                appointments {
+                    id
+                    patientName
+                    status
+                    reason
+                }
+            }
+        }
+        """;
+
+    Console.WriteLine("Query gửi lên POST /graphql:");
+    Console.WriteLine(query);
+
+    var jsonFormatted = await ExecuteGraphqlAndFormatAsync(client, query);
+    Console.ForegroundColor = ConsoleColor.Green;
+    Console.WriteLine("\nKết quả JSON lồng nhau trả về:");
+    Console.ResetColor();
+    Console.WriteLine(jsonFormatted);
+}
+
+// =============================================================================
+// BÀI 3: SO SÁNH HIỆU NĂNG THỰC TẾ REST vs GRAPHQL (10 REQUESTS LIÊN TIẾP)
+// =============================================================================
+static async Task RunRestVsGraphqlBenchmarkAsync(HttpClient client)
+{
+    Console.WriteLine("================================================================================");
+    Console.WriteLine("   [GRAPHQL - BÀI 3] BENCHMARK HIỆU NĂNG REST vs GRAPHQL (10 REQUESTS LIÊN TIẾP)");
+    Console.WriteLine("================================================================================");
+
+    const int iterations = 10;
+    const string minimalQuery = "{ doctors { id name } }";
+    var graphqlPayload = new GraphqlRequest { Query = minimalQuery };
+
+    // Warm-up 1 request cho mỗi kênh để tránh ảnh hưởng JIT & khởi tạo kết nối TCP lần đầu
+    await client.GetByteArrayAsync("/doctors");
+    using (var warmRes = await client.PostAsJsonAsync("/graphql", graphqlPayload))
+    {
+        warmRes.EnsureSuccessStatusCode();
+        await warmRes.Content.ReadAsByteArrayAsync();
+    }
+
+    // (a) Benchmark REST API: GET /doctors (10 lần liên tiếp)
+    long restTotalBytes = 0;
+    var restSw = Stopwatch.StartNew();
+    for (int i = 0; i < iterations; i++)
+    {
+        var bytes = await client.GetByteArrayAsync("/doctors");
+        restTotalBytes += bytes.Length;
+    }
+    restSw.Stop();
+
+    // (b) Benchmark GraphQL API: POST /graphql chỉ lấy id và name (10 lần liên tiếp)
+    long gqlTotalBytes = 0;
+    var gqlSw = Stopwatch.StartNew();
+    for (int i = 0; i < iterations; i++)
+    {
+        using var response = await client.PostAsJsonAsync("/graphql", graphqlPayload);
+        response.EnsureSuccessStatusCode();
+        var bytes = await response.Content.ReadAsByteArrayAsync();
+        gqlTotalBytes += bytes.Length;
+    }
+    gqlSw.Stop();
+
+    double restTotalMs = restSw.Elapsed.TotalMilliseconds;
+    double restAvgMs = restTotalMs / iterations;
+    double restAvgBytes = (double)restTotalBytes / iterations;
+
+    double gqlTotalMs = gqlSw.Elapsed.TotalMilliseconds;
+    double gqlAvgMs = gqlTotalMs / iterations;
+    double gqlAvgBytes = (double)gqlTotalBytes / iterations;
+
+    double payloadReductionPct = restTotalBytes > 0
+        ? (1.0 - (double)gqlTotalBytes / restTotalBytes) * 100.0
+        : 0;
+
+    Console.WriteLine($"\nSố lượng request mỗi phương thức: {iterations} lần liên tiếp");
+    Console.WriteLine("+------------------------+-------------------+-------------------+--------------------+--------------------+");
+    Console.WriteLine("| Phương thức            | Tổng TG (ms)      | TB / req (ms)     | Tổng Payload (B)   | TB / req (bytes)   |");
+    Console.WriteLine("+------------------------+-------------------+-------------------+--------------------+--------------------+");
+    Console.WriteLine($"| REST (GET /doctors)    | {restTotalMs,17:F2} | {restAvgMs,17:F2} | {restTotalBytes,18} | {restAvgBytes,18:F1} |");
+    Console.WriteLine($"| GraphQL (id, name)     | {gqlTotalMs,17:F2} | {gqlAvgMs,17:F2} | {gqlTotalBytes,18} | {gqlAvgBytes,18:F1} |");
+    Console.WriteLine("+------------------------+-------------------+-------------------+--------------------+--------------------+");
+    Console.ForegroundColor = ConsoleColor.Cyan;
+    Console.WriteLine($"=> Mức giảm kích thước payload của GraphQL so với REST: {payloadReductionPct:F2}%");
+    Console.ResetColor();
+}
+
+static async Task<string> ExecuteGraphqlAndFormatAsync(HttpClient client, string query)
+{
+    var request = new GraphqlRequest { Query = query };
+    using var response = await client.PostAsJsonAsync("/graphql", request);
+    var rawJson = await response.Content.ReadAsStringAsync();
+
+    if (!response.IsSuccessStatusCode)
+    {
+        throw new InvalidOperationException($"GraphQL trả về HTTP {(int)response.StatusCode}: {rawJson}");
+    }
+
+    using var doc = JsonDocument.Parse(rawJson);
+    return JsonSerializer.Serialize(doc.RootElement, new JsonSerializerOptions
+    {
+        WriteIndented = true,
+        Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping
+    });
 }
