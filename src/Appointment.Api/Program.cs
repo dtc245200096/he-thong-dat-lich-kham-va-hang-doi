@@ -1,6 +1,7 @@
-using System.Collections.Concurrent;
 using Appointment.Api.GraphQL;
 using Appointment.Api.Hubs;
+using Appointment.Api.Services;
+using Microsoft.AspNetCore.Server.Kestrel.Core;
 using Microsoft.AspNetCore.SignalR;
 using Shared.Contracts.DTOs;
 using Shared.Contracts.Enums;
@@ -15,12 +16,35 @@ var builder = WebApplication.CreateBuilder(args);
 var connectionString = builder.Configuration.GetConnectionString("DefaultConnection");
 var rabbitMqHost = builder.Configuration["RabbitMQ:HostName"] ?? "localhost";
 var rabbitMqPort = builder.Configuration.GetValue<int>("RabbitMQ:Port", 5672);
+var httpPort = builder.Configuration.GetValue<int>("ServerPorts:Http", 5001);
+var grpcPort = builder.Configuration.GetValue<int>("ServerPorts:Grpc", 5051);
+
+// Trên Windows khi chạy HTTP cleartext (không SSL), gRPC yêu cầu cổng lắng nghe riêng chuẩn HTTP/2.
+// Giữ nguyên cổng HTTP/1.1+HTTP/2 cho REST, SignalR, GraphQL và mở thêm cổng HTTP/2 cho gRPC.
+if (string.IsNullOrEmpty(Environment.GetEnvironmentVariable("ASPNETCORE_HTTP_PORTS")))
+{
+    builder.WebHost.ConfigureKestrel(options =>
+    {
+        options.ListenAnyIP(httpPort, listenOptions =>
+        {
+            listenOptions.Protocols = HttpProtocols.Http1AndHttp2;
+        });
+        options.ListenAnyIP(grpcPort, listenOptions =>
+        {
+            listenOptions.Protocols = HttpProtocols.Http2;
+        });
+    });
+}
 
 builder.Logging.ClearProviders();
 builder.Logging.AddConsole();
 
-// Đăng ký SignalR Hub trực tiếp trên API Server để hỗ trợ kết nối realtime
+// Kho dữ liệu dùng chung cho REST, GraphQL, SignalR và gRPC
+builder.Services.AddSingleton<ClinicDataStore>();
+
+// Đăng ký SignalR Hub & gRPC Services
 builder.Services.AddSignalR();
+builder.Services.AddGrpc();
 
 // Cấu hình CORS cho Client kết nối qua HTTP & WebSocket
 builder.Services.AddCors(options =>
@@ -37,118 +61,37 @@ builder.Services.AddCors(options =>
 var app = builder.Build();
 
 var logger = app.Logger;
+var store = app.Services.GetRequiredService<ClinicDataStore>();
+
 logger.LogInformation(">>> [Appointment.Api] Starting service...");
-logger.LogInformation(">>> Database Connection: {ConnectionString}", 
+logger.LogInformation(">>> HTTP/REST/SignalR/GraphQL Port: {HttpPort} | gRPC (HTTP/2) Port: {GrpcPort}", httpPort, grpcPort);
+logger.LogInformation(">>> Database Connection: {ConnectionString}",
     string.IsNullOrEmpty(connectionString) ? "Not Configured" : "Configured from Environment/Config");
 logger.LogInformation(">>> RabbitMQ Broker: {Host}:{Port}", rabbitMqHost, rabbitMqPort);
 
 app.UseCors();
 
 // =============================================================================
-// DỮ LIỆU MẪU (MOCK IN-MEMORY DATA STORE)
+// KHỞI TẠO GRAPHQL EXECUTOR DÙNG CHUNG DỮ LIỆU VỚI CLINICDATASTORE
 // =============================================================================
-var doctors = new List<Doctor>
-{
-    new() { Id = Guid.Parse("11111111-1111-1111-1111-111111111111"), FullName = "BS. Nguyễn Văn A", Specialty = "Nội tổng quát", RoomNumber = "Phòng 101", IsActive = true, MaxDailyPatients = 25 },
-    new() { Id = Guid.Parse("22222222-2222-2222-2222-222222222222"), FullName = "BS. Trần Thị B", Specialty = "Tim mạch", RoomNumber = "Phòng 102", IsActive = true, MaxDailyPatients = 20 },
-    new() { Id = Guid.Parse("33333333-3333-3333-3333-333333333333"), FullName = "BS. Lê Văn C", Specialty = "Nhi khoa", RoomNumber = "Phòng 103", IsActive = true, MaxDailyPatients = 30 },
-    new() { Id = Guid.Parse("44444444-4444-4444-4444-444444444444"), FullName = "BS. Phạm Thị D", Specialty = "Da liễu", RoomNumber = "Phòng 104", IsActive = true, MaxDailyPatients = 18 }
-};
-
-var patients = new List<Patient>
-{
-    new() { Id = Guid.Parse("88888888-8888-8888-8888-888888888888"), FullName = "Nguyễn Minh Quân", PhoneNumber = "0901234567", Email = "quan.nm@example.com" },
-    new() { Id = Guid.Parse("77777777-7777-7777-7777-777777777777"), FullName = "Trần Thu Hà", PhoneNumber = "0912345678", Email = "ha.tt@example.com" },
-    new() { Id = Guid.Parse("66666666-6666-6666-6666-666666666666"), FullName = "Lê Hoàng Nam", PhoneNumber = "0987654321", Email = "nam.lh@example.com" }
-};
-
-var today = DateTime.Today;
-var slots = new List<TimeSlot>
-{
-    // Khung giờ BS. Nguyễn Văn A
-    new() { Id = Guid.Parse("a1111111-0000-0000-0000-000000000001"), DoctorId = Guid.Parse("11111111-1111-1111-1111-111111111111"), StartTime = today.AddHours(8), EndTime = today.AddHours(8).AddMinutes(30), IsBooked = false },
-    new() { Id = Guid.Parse("a1111111-0000-0000-0000-000000000002"), DoctorId = Guid.Parse("11111111-1111-1111-1111-111111111111"), StartTime = today.AddHours(8).AddMinutes(30), EndTime = today.AddHours(9), IsBooked = false },
-    new() { Id = Guid.Parse("a1111111-0000-0000-0000-000000000003"), DoctorId = Guid.Parse("11111111-1111-1111-1111-111111111111"), StartTime = today.AddHours(9), EndTime = today.AddHours(9).AddMinutes(30), IsBooked = true },
-
-    // Khung giờ BS. Trần Thị B
-    new() { Id = Guid.Parse("b2222222-0000-0000-0000-000000000001"), DoctorId = Guid.Parse("22222222-2222-2222-2222-222222222222"), StartTime = today.AddHours(8), EndTime = today.AddHours(8).AddMinutes(30), IsBooked = false },
-    new() { Id = Guid.Parse("b2222222-0000-0000-0000-000000000002"), DoctorId = Guid.Parse("22222222-2222-2222-2222-222222222222"), StartTime = today.AddHours(8).AddMinutes(30), EndTime = today.AddHours(9), IsBooked = false },
-
-    // Khung giờ BS. Lê Văn C
-    new() { Id = Guid.Parse("c3333333-0000-0000-0000-000000000001"), DoctorId = Guid.Parse("33333333-3333-3333-3333-333333333333"), StartTime = today.AddHours(9), EndTime = today.AddHours(9).AddMinutes(30), IsBooked = false },
-
-    // Khung giờ BS. Phạm Thị D
-    new() { Id = Guid.Parse("d4444444-0000-0000-0000-000000000001"), DoctorId = Guid.Parse("44444444-4444-4444-4444-444444444444"), StartTime = today.AddHours(13).AddMinutes(30), EndTime = today.AddHours(14), IsBooked = false },
-    new() { Id = Guid.Parse("d4444444-0000-0000-0000-000000000002"), DoctorId = Guid.Parse("44444444-4444-4444-4444-444444444444"), StartTime = today.AddHours(14), EndTime = today.AddHours(14).AddMinutes(30), IsBooked = false }
-};
-
-var appointments = new ConcurrentDictionary<Guid, AppointmentModel>();
-int globalTicketSequence = 10; // Bắt đầu từ số 10 để mô phỏng hàng đợi đang hoạt động
-
-// Khởi tạo một số lịch hẹn mẫu và vé hàng đợi phục vụ REST & GraphQL Nested Queries
-var sampleAppointmentId = Guid.Parse("99999999-9999-9999-9999-999999999999");
-appointments.TryAdd(sampleAppointmentId, new AppointmentModel
-{
-    Id = sampleAppointmentId,
-    PatientId = Guid.Parse("88888888-8888-8888-8888-888888888888"),
-    DoctorId = Guid.Parse("11111111-1111-1111-1111-111111111111"),
-    TimeSlotId = Guid.Parse("a1111111-0000-0000-0000-000000000003"),
-    AppointmentDate = today.AddHours(9),
-    Status = AppointmentStatus.Confirmed,
-    Reason = "Tái khám định kỳ tăng huyết áp",
-    CreatedAt = DateTime.UtcNow.AddMinutes(-30)
-});
-
-var sampleAppointment2Id = Guid.Parse("99999999-9999-9999-9999-999999999992");
-appointments.TryAdd(sampleAppointment2Id, new AppointmentModel
-{
-    Id = sampleAppointment2Id,
-    PatientId = Guid.Parse("77777777-7777-7777-7777-777777777777"),
-    DoctorId = Guid.Parse("22222222-2222-2222-2222-222222222222"),
-    TimeSlotId = Guid.Parse("b2222222-0000-0000-0000-000000000001"),
-    AppointmentDate = today.AddHours(8),
-    Status = AppointmentStatus.Completed,
-    Reason = "Kiểm tra nhịp tim và đo điện tâm đồ",
-    CreatedAt = DateTime.UtcNow.AddMinutes(-60),
-    UpdatedAt = DateTime.UtcNow.AddMinutes(-20)
-});
-
-var sampleAppointment3Id = Guid.Parse("99999999-9999-9999-9999-999999999993");
-appointments.TryAdd(sampleAppointment3Id, new AppointmentModel
-{
-    Id = sampleAppointment3Id,
-    PatientId = Guid.Parse("66666666-6666-6666-6666-666666666666"),
-    DoctorId = Guid.Parse("44444444-4444-4444-4444-444444444444"),
-    TimeSlotId = Guid.Parse("d4444444-0000-0000-0000-000000000001"),
-    AppointmentDate = today.AddHours(13).AddMinutes(30),
-    Status = AppointmentStatus.Pending,
-    Reason = "Khám viêm da cơ địa",
-    CreatedAt = DateTime.UtcNow.AddMinutes(-10)
-});
-
-var queueTickets = new ConcurrentBag<QueueTicket>
-{
-    new() { Id = Guid.Parse("e1111111-0000-0000-0000-000000000001"), AppointmentId = sampleAppointmentId, DoctorId = Guid.Parse("11111111-1111-1111-1111-111111111111"), TicketNumber = 9, EstimatedTime = today.AddHours(9), Status = "Serving" },
-    new() { Id = Guid.Parse("e2222222-0000-0000-0000-000000000002"), AppointmentId = sampleAppointment2Id, DoctorId = Guid.Parse("22222222-2222-2222-2222-222222222222"), TicketNumber = 4, EstimatedTime = today.AddHours(8), Status = "Completed" },
-    new() { Id = Guid.Parse("e4444444-0000-0000-0000-000000000003"), AppointmentId = sampleAppointment3Id, DoctorId = Guid.Parse("44444444-4444-4444-4444-444444444444"), TicketNumber = 1, EstimatedTime = today.AddHours(13).AddMinutes(30), Status = "Waiting" }
-};
-
 var graphqlExecutor = new SimpleGraphqlExecutor(
-    getDoctors: () => doctors.ToList(),
-    getSlots: () => slots.ToList(),
-    getAppointments: () => appointments.Values.ToList(),
-    getPatients: () => patients.ToList(),
-    getQueueTickets: () => queueTickets.ToList()
+    getDoctors: () => store.Doctors.ToList(),
+    getSlots: () => store.GetSlotsSnapshot(),
+    getAppointments: () => store.Appointments.Values.ToList(),
+    getPatients: () => store.Patients.ToList(),
+    getQueueTickets: () => store.QueueTickets.ToList()
 );
 
 // =============================================================================
-// ROOT & SIGNALR HUB REGISTRATION
+// ROOT, SIGNALR HUB & GRPC SERVICE REGISTRATION
 // =============================================================================
 app.MapGet("/", () => Results.Ok(new
 {
     Service = "Appointment.Api",
     Status = "Healthy",
     SignalREndpoint = "/hubs/queue",
+    GraphQLEndpoint = "/graphql",
+    GrpcPort = grpcPort,
     Version = "1.0.0",
     Timestamp = DateTime.UtcNow
 }));
@@ -156,22 +99,25 @@ app.MapGet("/", () => Results.Ok(new
 // Đăng ký SignalR Hub tại endpoint /hubs/queue
 app.MapHub<QueueHub>("/hubs/queue");
 
+// Đăng ký gRPC Service (QueueService: GetAppointmentHistory, WatchQueueUpdates, CreateAppointment)
+app.MapGrpcService<QueueGrpcService>();
+
 // =============================================================================
-// CÁC REST ENDPOINTS
+// CÁC REST ENDPOINTS HIỆN CÓ (GIỮ NGUYÊN KHÔNG PHÁ VỠ KIẾN TRÚC CŨ)
 // =============================================================================
 
 // 1. GET /doctors
-app.MapGet("/doctors", (ILogger<Program> log) =>
+app.MapGet("/doctors", (ClinicDataStore dataStore, ILogger<Program> log) =>
 {
-    log.LogInformation("[GET /doctors] Fetching active doctors list (Total: {Count})", doctors.Count);
-    return Results.Ok(doctors);
+    log.LogInformation("[GET /doctors] Fetching active doctors list (Total: {Count})", dataStore.Doctors.Count);
+    return Results.Ok(dataStore.Doctors);
 });
 
 // 2. GET /doctors/{id}
-app.MapGet("/doctors/{id:guid}", (Guid id, ILogger<Program> log) =>
+app.MapGet("/doctors/{id:guid}", (Guid id, ClinicDataStore dataStore, ILogger<Program> log) =>
 {
     log.LogInformation("[GET /doctors/{Id}] Fetching doctor details", id);
-    var doctor = doctors.FirstOrDefault(d => d.Id == id);
+    var doctor = dataStore.Doctors.FirstOrDefault(d => d.Id == id);
     if (doctor is null)
     {
         return Results.NotFound(new ApiErrorResponse
@@ -186,10 +132,10 @@ app.MapGet("/doctors/{id:guid}", (Guid id, ILogger<Program> log) =>
 });
 
 // 3. GET /doctors/{id}/slots
-app.MapGet("/doctors/{id:guid}/slots", (Guid id, ILogger<Program> log) =>
+app.MapGet("/doctors/{id:guid}/slots", (Guid id, ClinicDataStore dataStore, ILogger<Program> log) =>
 {
     log.LogInformation("[GET /doctors/{DoctorId}/slots] Fetching available slots", id);
-    var doctor = doctors.FirstOrDefault(d => d.Id == id);
+    var doctor = dataStore.Doctors.FirstOrDefault(d => d.Id == id);
     if (doctor is null)
     {
         return Results.NotFound(new ApiErrorResponse
@@ -199,16 +145,15 @@ app.MapGet("/doctors/{id:guid}/slots", (Guid id, ILogger<Program> log) =>
         });
     }
 
-    var doctorSlots = slots.Where(s => s.DoctorId == id).ToList();
+    var doctorSlots = dataStore.GetSlotsSnapshot().Where(s => s.DoctorId == id).ToList();
     return Results.Ok(doctorSlots);
 });
 
-// 4. POST /appointments - Tiếp nhận đặt lịch & Kích hoạt tiến trình xếp hàng thời gian thực
-app.MapPost("/appointments", (CreateAppointmentRequest request, IHubContext<QueueHub> hubContext, ILogger<Program> log) =>
+// 4. POST /appointments - Tiếp nhận đặt lịch & Kích hoạt tiến trình xếp hàng thời gian thực (SignalR)
+app.MapPost("/appointments", (CreateAppointmentRequest request, ClinicDataStore dataStore, IHubContext<QueueHub> hubContext, ILogger<Program> log) =>
 {
     log.LogInformation("[POST /appointments] Receiving appointment booking request");
 
-    // Validation 400 Bad Request
     var validationErrors = new Dictionary<string, string[]>();
     if (request.PatientId == Guid.Empty) validationErrors.Add(nameof(request.PatientId), ["Mã bệnh nhân không được để trống."]);
     if (request.DoctorId == Guid.Empty) validationErrors.Add(nameof(request.DoctorId), ["Mã bác sĩ không được để trống."]);
@@ -225,8 +170,7 @@ app.MapPost("/appointments", (CreateAppointmentRequest request, IHubContext<Queu
         });
     }
 
-    // Kiểm tra bác sĩ & khung giờ (404)
-    var doctor = doctors.FirstOrDefault(d => d.Id == request.DoctorId);
+    var doctor = dataStore.Doctors.FirstOrDefault(d => d.Id == request.DoctorId);
     if (doctor is null)
     {
         return Results.NotFound(new ApiErrorResponse
@@ -236,7 +180,7 @@ app.MapPost("/appointments", (CreateAppointmentRequest request, IHubContext<Queu
         });
     }
 
-    var slot = slots.FirstOrDefault(s => s.Id == request.TimeSlotId && s.DoctorId == request.DoctorId);
+    var slot = dataStore.GetSlotsSnapshot().FirstOrDefault(s => s.Id == request.TimeSlotId && s.DoctorId == request.DoctorId);
     if (slot is null)
     {
         return Results.NotFound(new ApiErrorResponse
@@ -255,7 +199,6 @@ app.MapPost("/appointments", (CreateAppointmentRequest request, IHubContext<Queu
         });
     }
 
-    // Tạo lịch hẹn với trạng thái khởi tạo: Pending
     var appointment = new AppointmentModel
     {
         Id = Guid.NewGuid(),
@@ -268,21 +211,14 @@ app.MapPost("/appointments", (CreateAppointmentRequest request, IHubContext<Queu
         CreatedAt = DateTime.UtcNow
     };
 
-    appointments.TryAdd(appointment.Id, appointment);
+    dataStore.Appointments.TryAdd(appointment.Id, appointment);
 
-    // =========================================================================
-    // MÔ PHỎNG TIẾN TRÌNH XỬ LÝ HÀNG ĐỢI HẬU TRƯỜNG & SIGNALR REALTIME (Yêu cầu 1, 2, 3)
-    // Tương đương với việc bắn sự kiện lên RabbitMQ -> Queue.Worker tiêu thụ -> phát SignalR
-    // =========================================================================
     _ = Task.Run(async () =>
     {
         try
         {
-            // Giả lập độ trễ hàng đợi 2.5 giây
             await Task.Delay(2500);
 
-            // Kiểm tra kịch bản lỗi 'failed' (Yêu cầu 2):
-            // Nếu lý do khám chứa "fail", "loi", "error", giả lập tình huống khung giờ đầy đột xuất hoặc lỗi xử lý
             var reason = request.Reason ?? string.Empty;
             bool shouldFail = reason.Contains("fail", StringComparison.OrdinalIgnoreCase) ||
                               reason.Contains("loi", StringComparison.OrdinalIgnoreCase) ||
@@ -290,17 +226,16 @@ app.MapPost("/appointments", (CreateAppointmentRequest request, IHubContext<Queu
 
             if (shouldFail)
             {
-                var failedAppointment = appointment with 
-                { 
-                    Status = AppointmentStatus.Failed, 
+                var failedAppointment = appointment with
+                {
+                    Status = AppointmentStatus.Failed,
                     Reason = $"{appointment.Reason} [LÝ DO LỖI: Khung giờ đầy đột xuất do tiếp nhận ca cấp cứu ưu tiên]",
-                    UpdatedAt = DateTime.UtcNow 
+                    UpdatedAt = DateTime.UtcNow
                 };
-                appointments[appointment.Id] = failedAppointment;
+                dataStore.Appointments[appointment.Id] = failedAppointment;
 
                 log.LogWarning("[Queue Background Worker] Lịch hẹn {AppointmentId} xử lý THẤT BẠI (Status: Failed)", appointment.Id);
 
-                // Phát thông báo FAILED tới đúng SignalR Group của lịch hẹn (Isolation - Yêu cầu 3)
                 await hubContext.Clients.Group($"Appointment_{appointment.Id}").SendAsync("ReceiveAppointmentStatus", new AppointmentStatusNotification
                 {
                     AppointmentId = appointment.Id,
@@ -313,16 +248,15 @@ app.MapPost("/appointments", (CreateAppointmentRequest request, IHubContext<Queu
             }
             else
             {
-                // Cấp số thứ tự (Ticket Number)
-                var ticketNumber = Interlocked.Increment(ref globalTicketSequence);
-                var confirmedAppointment = appointment with 
-                { 
-                    Status = AppointmentStatus.Confirmed, 
-                    UpdatedAt = DateTime.UtcNow 
+                var ticketNumber = dataStore.NextTicketNumber();
+                var confirmedAppointment = appointment with
+                {
+                    Status = AppointmentStatus.Confirmed,
+                    UpdatedAt = DateTime.UtcNow
                 };
-                appointments[appointment.Id] = confirmedAppointment;
+                dataStore.Appointments[appointment.Id] = confirmedAppointment;
 
-                queueTickets.Add(new QueueTicket
+                dataStore.QueueTickets.Add(new QueueTicket
                 {
                     Id = Guid.NewGuid(),
                     AppointmentId = appointment.Id,
@@ -333,17 +267,11 @@ app.MapPost("/appointments", (CreateAppointmentRequest request, IHubContext<Queu
                     CreatedAt = DateTime.UtcNow
                 });
 
-                // Đánh dấu slot đã đặt
-                var slotIndex = slots.FindIndex(s => s.Id == slot.Id);
-                if (slotIndex >= 0)
-                {
-                    slots[slotIndex] = slot with { IsBooked = true };
-                }
+                dataStore.MarkSlotBooked(slot.Id);
 
-                log.LogInformation("[Queue Background Worker] Lịch hẹn {AppointmentId} đã XÁC NHẬN! Cấp STT: #{TicketNumber}", 
+                log.LogInformation("[Queue Background Worker] Lịch hẹn {AppointmentId} đã XÁC NHẬN! Cấp STT: #{TicketNumber}",
                     appointment.Id, ticketNumber);
 
-                // Phát thông báo CONFIRMED tới đúng SignalR Group của lịch hẹn (Isolation - Yêu cầu 3)
                 await hubContext.Clients.Group($"Appointment_{appointment.Id}").SendAsync("ReceiveAppointmentStatus", new AppointmentStatusNotification
                 {
                     AppointmentId = appointment.Id,
@@ -356,7 +284,6 @@ app.MapPost("/appointments", (CreateAppointmentRequest request, IHubContext<Queu
                     Timestamp = DateTime.UtcNow
                 });
 
-                // Đồng thời phát cập nhật tới màn hình chờ của bác sĩ
                 await hubContext.Clients.Group($"DoctorQueue_{doctor.Id}").SendAsync("ReceiveQueueUpdate", new
                 {
                     DoctorId = doctor.Id,
@@ -380,14 +307,36 @@ app.MapPost("/appointments", (CreateAppointmentRequest request, IHubContext<Queu
     });
 });
 
-// 5. GET /appointments/{id} - Tra cứu chi tiết một lịch hẹn (Dùng đối chiếu trạng thái cuối - Yêu cầu 1)
-app.MapGet("/appointments/{id:guid}", (Guid id, ILogger<Program> log) =>
+// =============================================================================
+// REST ENDPOINT MỚI: POST /api/appointments (PHỤC VỤ BENCHMARK REST vs gRPC - BÀI 3)
+// =============================================================================
+app.MapPost("/api/appointments", (CreateAppointmentRequest request, ClinicDataStore dataStore) =>
+{
+    var (result, error, statusCode) = dataStore.CreateAppointmentWithTicketImmediate(request);
+
+    if (result is null)
+    {
+        var apiError = new ApiErrorResponse
+        {
+            StatusCode = statusCode,
+            Message = error ?? "Không thể tạo lịch hẹn."
+        };
+        return statusCode == StatusCodes.Status404NotFound
+            ? Results.NotFound(apiError)
+            : Results.BadRequest(apiError);
+    }
+
+    return Results.Created($"/appointments/{result.AppointmentId}", result);
+});
+
+// 5. GET /appointments/{id}
+app.MapGet("/appointments/{id:guid}", (Guid id, ClinicDataStore dataStore, ILogger<Program> log) =>
 {
     log.LogInformation("[GET /appointments/{Id}] Looking up appointment details", id);
 
-    if (appointments.TryGetValue(id, out var appointment))
+    if (dataStore.Appointments.TryGetValue(id, out var appointment))
     {
-        var doctor = doctors.FirstOrDefault(d => d.Id == appointment.DoctorId);
+        var doctor = dataStore.Doctors.FirstOrDefault(d => d.Id == appointment.DoctorId);
         return Results.Ok(new
         {
             Appointment = appointment,
@@ -408,14 +357,14 @@ app.MapGet("/appointments/{id:guid}", (Guid id, ILogger<Program> log) =>
 });
 
 // 6. DELETE /appointments/{id}
-app.MapDelete("/appointments/{id:guid}", (Guid id, ILogger<Program> log) =>
+app.MapDelete("/appointments/{id:guid}", (Guid id, ClinicDataStore dataStore, ILogger<Program> log) =>
 {
     log.LogInformation("[DELETE /appointments/{Id}] Request to cancel appointment", id);
 
-    if (appointments.TryGetValue(id, out var appointment))
+    if (dataStore.Appointments.TryGetValue(id, out var appointment))
     {
         var updated = appointment with { Status = AppointmentStatus.Cancelled, UpdatedAt = DateTime.UtcNow };
-        appointments[id] = updated;
+        dataStore.Appointments[id] = updated;
 
         return Results.Ok(new
         {
@@ -433,11 +382,11 @@ app.MapDelete("/appointments/{id:guid}", (Guid id, ILogger<Program> log) =>
 });
 
 // 7. GET /queues/{doctorId}
-app.MapGet("/queues/{doctorId:guid}", (Guid doctorId, ILogger<Program> log) =>
+app.MapGet("/queues/{doctorId:guid}", (Guid doctorId, ClinicDataStore dataStore, ILogger<Program> log) =>
 {
     log.LogInformation("[GET /queues/{DoctorId}] Getting queue status", doctorId);
 
-    var doctor = doctors.FirstOrDefault(d => d.Id == doctorId);
+    var doctor = dataStore.Doctors.FirstOrDefault(d => d.Id == doctorId);
     if (doctor is null)
     {
         return Results.NotFound(new ApiErrorResponse
@@ -466,7 +415,7 @@ app.MapGet("/queues/{doctorId:guid}", (Guid doctorId, ILogger<Program> log) =>
 });
 
 // =============================================================================
-// GRAPHQL ENDPOINT (POST /graphql) - Bài 1, 2, 3
+// GRAPHQL ENDPOINT (POST /graphql)
 // =============================================================================
 app.MapPost("/graphql", (GraphqlRequest request, ILogger<Program> log) =>
 {

@@ -7,13 +7,14 @@ $projects = @(
     "src/Appointment.Api/Appointment.Api.csproj",
     "src/Queue.Worker/Queue.Worker.csproj",
     "src/Notification.Service/Notification.Service.csproj",
-    "src/Patient.Client/Patient.Client.csproj"
+    "src/Patient.Client/Patient.Client.csproj",
+    "src/Clinic.Benchmark/Clinic.Benchmark.csproj"
 )
 
 $hasError = $false
 foreach ($proj in $projects) {
-    Write-Host "`n>>> Building $proj ..." -ForegroundColor Yellow
-    dotnet build $proj
+    Write-Host "`n>>> Building $proj --no-restore ..." -ForegroundColor Yellow
+    dotnet build --no-restore $proj
     if ($LASTEXITCODE -ne 0) {
         Write-Host "Build failed for $proj" -ForegroundColor Red
         $hasError = $true
@@ -28,4 +29,3 @@ if (-not $hasError) {
 } else {
     exit 1
 }
-

@@ -3,6 +3,9 @@ using System.Diagnostics;
 using System.Net.Http.Json;
 using System.Text;
 using System.Text.Json;
+using ClinicQueueSystem.Grpc.Queue;
+using Grpc.Core;
+using Grpc.Net.Client;
 using Microsoft.AspNetCore.SignalR.Client;
 using Microsoft.Extensions.Configuration;
 using Shared.Contracts.DTOs;
@@ -18,15 +21,19 @@ var configuration = new ConfigurationBuilder()
     .Build();
 
 var appointmentApiUrl = configuration["ServiceUrls:AppointmentApi"] ?? "http://localhost:5001";
+var appointmentGrpcUrl = configuration["ServiceUrls:AppointmentGrpc"] ?? "http://localhost:5051";
 var signalRHubUrl = $"{appointmentApiUrl.TrimEnd('/')}/hubs/queue";
 
 using var httpClient = new HttpClient { BaseAddress = new Uri(appointmentApiUrl) };
+using var grpcChannel = GrpcChannel.ForAddress(appointmentGrpcUrl);
+var grpcClient = new QueueService.QueueServiceClient(grpcChannel);
 
 Console.WriteLine("================================================================================");
 Console.WriteLine("   HỆ THỐNG ĐẶT LỊCH KHÁM VÀ QUẢN LÝ HÀNG ĐỢI - .NET 10 MINIMAL API & SIGNALR");
 Console.WriteLine("                         PATIENT CLIENT APPLICATION");
 Console.WriteLine("================================================================================");
 Console.WriteLine($"[Config] API Endpoint:        {appointmentApiUrl}");
+Console.WriteLine($"[Config] gRPC Endpoint:       {appointmentGrpcUrl}");
 Console.WriteLine($"[Config] SignalR Hub:         {signalRHubUrl}");
 Console.WriteLine("================================================================================\n");
 
@@ -36,12 +43,21 @@ var activeTrackingAppointments = new ConcurrentBag<Guid>();
 // Khởi tạo SignalR Hub Connection với chính sách tự động kết nối lại
 var hubConnection = BuildHubConnection(signalRHubUrl, activeTrackingAppointments, httpClient);
 
-// Hỗ trợ chạy kiểm thử tự động các bài GraphQL qua tham số dòng lệnh (--verify-graphql)
+// Hỗ trợ chạy kiểm thử tự động GraphQL hoặc gRPC qua tham số dòng lệnh
 if (args.Contains("--verify-graphql", StringComparer.OrdinalIgnoreCase))
 {
     await RunGraphqlSelectedFieldsAsync(httpClient);
     await RunGraphqlNestedQueryAsync(httpClient);
     await RunRestVsGraphqlBenchmarkAsync(httpClient);
+    await hubConnection.DisposeAsync();
+    return;
+}
+
+if (args.Contains("--verify-grpc", StringComparer.OrdinalIgnoreCase))
+{
+    const string samplePatientId = "88888888-8888-8888-8888-888888888888";
+    await RunGrpcAppointmentHistoryAsync(grpcClient, samplePatientId);
+    await RunGrpcWatchQueueUpdatesAsync(grpcClient, samplePatientId);
     await hubConnection.DisposeAsync();
     return;
 }
@@ -59,6 +75,8 @@ while (running)
     Console.WriteLine("7. [GraphQL - Bài 1] Truy vấn bác sĩ chỉ lấy 3 trường (id, name, maxDailyPatients)");
     Console.WriteLine("8. [GraphQL - Bài 2] Truy vấn lồng nhau nhiều cấp (doctors -> slots & appointments)");
     Console.WriteLine("9. [GraphQL - Bài 3] Benchmark hiệu năng REST vs GraphQL (10 requests liên tiếp)");
+    Console.WriteLine("10. [gRPC - Câu 1] Tra cứu lịch sử khám bệnh nhân (Unary: GetAppointmentHistory)");
+    Console.WriteLine("11. [gRPC - Câu 2] Theo dõi hàng đợi real-time (Server Streaming: WatchQueueUpdates)");
     Console.WriteLine("0. Thoát");
     Console.Write("\nNhập lựa chọn của bạn: ");
 
@@ -95,6 +113,12 @@ while (running)
                 break;
             case "9":
                 await RunRestVsGraphqlBenchmarkAsync(httpClient);
+                break;
+            case "10":
+                await RunGrpcAppointmentHistoryAsync(grpcClient);
+                break;
+            case "11":
+                await RunGrpcWatchQueueUpdatesAsync(grpcClient);
                 break;
             case "0":
                 running = false;
@@ -722,4 +746,118 @@ static async Task<string> ExecuteGraphqlAndFormatAsync(HttpClient client, string
         WriteIndented = true,
         Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping
     });
+}
+
+// =============================================================================
+// CHƯƠNG 5 (gRPC - CÂU 1): UNARY RPC - LỊCH SỬ KHÁM BỆNH (GetAppointmentHistory)
+// =============================================================================
+static async Task RunGrpcAppointmentHistoryAsync(QueueService.QueueServiceClient grpcClient, string? defaultPatientId = null)
+{
+    Console.WriteLine("================================================================================");
+    Console.WriteLine("   [gRPC - CÂU 1] TRA CỨU LỊCH SỬ KHÁM BỆNH NHÂN (Unary: GetAppointmentHistory)");
+    Console.WriteLine("================================================================================");
+
+    string patientId;
+    if (!string.IsNullOrWhiteSpace(defaultPatientId))
+    {
+        patientId = defaultPatientId;
+    }
+    else
+    {
+        Console.Write("Nhập Patient ID (bỏ trống dùng bệnh nhân mẫu 88888888-8888-8888-8888-888888888888): ");
+        var input = Console.ReadLine()?.Trim();
+        patientId = string.IsNullOrEmpty(input) ? "88888888-8888-8888-8888-888888888888" : input;
+    }
+
+    try
+    {
+        Console.WriteLine($">>> Gọi gRPC Unary: QueueService.GetAppointmentHistory(patient_id = {patientId})...");
+        var response = await grpcClient.GetAppointmentHistoryAsync(new GetAppointmentHistoryRequest
+        {
+            PatientId = patientId
+        });
+
+        Console.ForegroundColor = ConsoleColor.Green;
+        Console.WriteLine($"\nBệnh nhân: {response.PatientName} ({response.PatientId})");
+        Console.WriteLine($"Tổng số lượt đặt lịch / khám trước đó: {response.TotalCount}");
+        Console.ResetColor();
+        Console.WriteLine(new string('-', 95));
+
+        foreach (var item in response.Items)
+        {
+            Console.WriteLine($"• Mã lịch hẹn: {item.AppointmentId}");
+            Console.WriteLine($"  Ngày khám:   {item.AppointmentDate} | STT: #{item.TicketNumber} | Trạng thái: {item.Status}");
+            Console.WriteLine($"  Bác sĩ:      {item.DoctorName} ({item.Specialty}) - {item.RoomNumber}");
+            Console.WriteLine($"  Lý do:       {item.Reason}");
+            Console.WriteLine(new string('-', 95));
+        }
+    }
+    catch (RpcException ex)
+    {
+        Console.ForegroundColor = ConsoleColor.Red;
+        Console.WriteLine($"[gRPC Error - {ex.StatusCode}] {ex.Status.Detail}");
+        Console.ResetColor();
+    }
+}
+
+// =============================================================================
+// CHƯƠNG 5 (gRPC - CÂU 2): SERVER STREAMING - THEO DÕI HÀNG ĐỢI (WatchQueueUpdates)
+// =============================================================================
+static async Task RunGrpcWatchQueueUpdatesAsync(QueueService.QueueServiceClient grpcClient, string? defaultPatientId = null)
+{
+    Console.WriteLine("================================================================================");
+    Console.WriteLine("   [gRPC - CÂU 2] THEO DÕI HÀNG ĐỢI REAL-TIME (Server Streaming: WatchQueueUpdates)");
+    Console.WriteLine("================================================================================");
+
+    string patientId;
+    if (!string.IsNullOrWhiteSpace(defaultPatientId))
+    {
+        patientId = defaultPatientId;
+    }
+    else
+    {
+        Console.Write("Nhập Patient ID (bỏ trống dùng bệnh nhân mẫu 88888888-8888-8888-8888-888888888888): ");
+        var input = Console.ReadLine()?.Trim();
+        patientId = string.IsNullOrEmpty(input) ? "88888888-8888-8888-8888-888888888888" : input;
+    }
+
+    using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+
+    try
+    {
+        Console.WriteLine($">>> Mở luồng gRPC Server Streaming: WatchQueueUpdates(patient_id = {patientId})...\n");
+        using var call = grpcClient.WatchQueueUpdates(new WatchQueueUpdatesRequest { PatientId = patientId }, cancellationToken: cts.Token);
+
+        // Đọc liên tục các bản tin đẩy về từ Server thông qua ResponseStream
+        while (await call.ResponseStream.MoveNext(cts.Token))
+        {
+            var update = call.ResponseStream.Current;
+
+            Console.ForegroundColor = update.StatusCode switch
+            {
+                "CALLING" => ConsoleColor.Green,
+                "NEAR_TURN" => ConsoleColor.Yellow,
+                "COMPLETED" => ConsoleColor.Cyan,
+                _ => ConsoleColor.White
+            };
+
+            Console.WriteLine($"[{update.Timestamp}] [{update.StatusText}] (STT #{update.TicketNumber} | Đang phục vụ: #{update.CurrentServingTicket} | Còn {update.PatientsAhead} người trước)");
+            Console.WriteLine($"  -> {update.DoctorName} ({update.RoomNumber}): {update.Message}");
+            Console.ResetColor();
+        }
+
+        Console.WriteLine("\n>>> Đã hoàn tất đọc toàn bộ luồng cập nhật từ Server.");
+    }
+    catch (RpcException ex) when (ex.StatusCode == StatusCode.Cancelled)
+    {
+        Console.ForegroundColor = ConsoleColor.Yellow;
+        Console.WriteLine("[gRPC Stream Cancelled] Client đã hủy theo dõi luồng cập nhật.");
+        Console.ResetColor();
+    }
+    catch (RpcException ex)
+    {
+        Console.ForegroundColor = ConsoleColor.Red;
+        Console.WriteLine($"[gRPC Stream Error - {ex.StatusCode}] {ex.Status.Detail}");
+        Console.ResetColor();
+    }
 }

@@ -1,0 +1,87 @@
+syntax = "proto3";
+
+option csharp_namespace = "ClinicQueueSystem.Grpc.Notification";
+
+package clinic.notification;
+
+// =============================================================================
+// Yêu cầu 4: Hợp đồng gRPC cho Dịch vụ Thông báo Phòng khám (Notification Service)
+// =============================================================================
+service NotificationService {
+  // Unary RPC: Gửi một thông báo nhắc lịch khám hoặc gọi số thứ tự tới bệnh nhân cụ thể.
+  // Phù hợp cho mô hình Request-Response tức thời, cần xác nhận đã tiếp nhận/gửi thành công.
+  rpc SendNotification (SendNotificationRequest) returns (SendNotificationResponse);
+
+  // Server Streaming RPC: Client (bệnh nhân hoặc màn hình quầy/phòng khám) mở kết nối
+  // theo dõi liên tục và nhận luồng thông báo mới đẩy xuống theo thời gian thực.
+  rpc WatchNotifications (WatchNotificationsRequest) returns (stream NotificationEvent);
+}
+
+enum NotificationType {
+  NOTIFICATION_TYPE_UNSPECIFIED = 0;
+  APPOINTMENT_REMINDER = 1;   // Nhắc lịch khám sắp tới
+  QUEUE_CALLED = 2;           // Gọi số thứ tự vào phòng khám
+  QUEUE_NEAR_TURN = 3;        // Cảnh báo sắp đến lượt (còn 1-2 người)
+  APPOINTMENT_CANCELLED = 4;  // Thông báo hủy/dời lịch
+  EMERGENCY_DELAY = 5;        // Thông báo trễ giờ do có ca cấp cứu
+}
+
+enum NotificationPriority {
+  PRIORITY_UNSPECIFIED = 0;
+  LOW = 1;
+  NORMAL = 2;
+  HIGH = 3;
+  URGENT = 4;
+}
+
+enum NotificationChannel {
+  CHANNEL_UNSPECIFIED = 0;
+  IN_APP = 1;                 // Thông báo trực tiếp trên App / SignalR
+  SMS = 2;                    // Tin nhắn SMS
+  EMAIL = 3;                  // Thư điện tử
+  MOBILE_PUSH = 4;            // Push Notification di động
+  CLINIC_DISPLAY_BOARD = 5;   // Bảng điện tử tại phòng chờ / quầy tiếp đón
+}
+
+message SendNotificationRequest {
+  string patient_id = 1;
+  string appointment_id = 2;
+  string title = 3;
+  string content = 4;
+  NotificationType type = 5;
+  NotificationPriority priority = 6;
+  NotificationChannel channel = 7;
+}
+
+message SendNotificationResponse {
+  string notification_id = 1;
+  bool accepted = 2;
+  string delivery_status = 3; // Queued, Sent, Failed
+  string sent_at = 4;
+  string error_message = 5;
+}
+
+message WatchNotificationsRequest {
+  // Lọc theo bệnh nhân (dùng cho app bệnh nhân)
+  string patient_id = 1;
+
+  // Lọc theo khoa/phòng khám/quầy tiếp nhận (dùng cho bảng điện tử hoặc nhân viên quầy)
+  string department_id = 2;
+
+  // Tùy chọn nhận lại các thông báo gần nhất khi mới kết nối/reconnect
+  bool include_recent_history = 3;
+}
+
+message NotificationEvent {
+  string notification_id = 1;
+  string patient_id = 2;
+  string department_id = 3;
+  string appointment_id = 4;
+  int32 ticket_number = 5;
+  string title = 6;
+  string content = 7;
+  NotificationType type = 8;
+  NotificationPriority priority = 9;
+  NotificationChannel channel = 10;
+  string created_at = 11;
+}

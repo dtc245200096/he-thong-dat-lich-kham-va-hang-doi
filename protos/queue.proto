@@ -1,0 +1,90 @@
+syntax = "proto3";
+
+option csharp_namespace = "ClinicQueueSystem.Grpc.Queue";
+
+package clinic.queue;
+
+// =============================================================================
+// Hợp đồng gRPC cho Dịch vụ Quản lý Lịch khám & Hàng đợi (Đề tài 09)
+// Bao gồm:
+//   1. GetAppointmentHistory (Unary RPC) - Yêu cầu 1
+//   2. WatchQueueUpdates (Server Streaming RPC) - Yêu cầu 2
+//   3. CreateAppointment (Unary RPC) - Yêu cầu 3 (Benchmark REST vs gRPC)
+// =============================================================================
+service QueueService {
+  // Yêu cầu 1: Lấy danh sách lịch sử các lần đặt lịch / lượt khám của một bệnh nhân
+  rpc GetAppointmentHistory (GetAppointmentHistoryRequest) returns (GetAppointmentHistoryResponse);
+
+  // Yêu cầu 2: Theo dõi luồng cập nhật trạng thái số thứ tự / lượt khám theo thời gian thực
+  rpc WatchQueueUpdates (WatchQueueUpdatesRequest) returns (stream QueueUpdateMessage);
+
+  // Yêu cầu 3: Tạo lịch hẹn và cấp số thứ tự khám (dùng so sánh hiệu năng với POST /api/appointments)
+  rpc CreateAppointment (CreateAppointmentGrpcRequest) returns (CreateAppointmentGrpcResponse);
+}
+
+// --- Messages cho Yêu cầu 1: GetAppointmentHistory ---
+
+message GetAppointmentHistoryRequest {
+  string patient_id = 1;
+}
+
+message AppointmentHistoryItem {
+  string appointment_id = 1;
+  string doctor_id = 2;
+  string doctor_name = 3;
+  string specialty = 4;
+  string room_number = 5;
+  string appointment_date = 6;
+  int32 ticket_number = 7;
+  string status = 8;
+  string reason = 9;
+}
+
+message GetAppointmentHistoryResponse {
+  string patient_id = 1;
+  string patient_name = 2;
+  int32 total_count = 3;
+  repeated AppointmentHistoryItem items = 4;
+}
+
+// --- Messages cho Yêu cầu 2: WatchQueueUpdates (Server Streaming) ---
+
+message WatchQueueUpdatesRequest {
+  string patient_id = 1;
+}
+
+message QueueUpdateMessage {
+  string appointment_id = 1;
+  string patient_id = 2;
+  string doctor_name = 3;
+  string room_number = 4;
+  int32 ticket_number = 5;
+  int32 current_serving_ticket = 6;
+  int32 patients_ahead = 7;
+  string status_code = 8;   // WAITING, NEAR_TURN, CALLING, COMPLETED
+  string status_text = 9;   // Đang chờ, Sắp đến lượt, Đang gọi vào phòng, Hoàn thành
+  string message = 10;
+  string timestamp = 11;
+}
+
+// --- Messages cho Yêu cầu 3: CreateAppointment (Benchmark) ---
+
+message CreateAppointmentGrpcRequest {
+  string patient_id = 1;
+  string doctor_id = 2;
+  string time_slot_id = 3;
+  string appointment_date = 4;
+  string reason = 5;
+}
+
+message CreateAppointmentGrpcResponse {
+  string appointment_id = 1;
+  string patient_id = 2;
+  string doctor_id = 3;
+  string doctor_name = 4;
+  string room_number = 5;
+  int32 ticket_number = 6;
+  string status = 7;
+  string estimated_time = 8;
+  string message = 9;
+}
